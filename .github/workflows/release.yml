@@ -1,0 +1,55 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      draft_id:
+        description: Numeric release draft ID
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency: publish-release
+
+jobs:
+  publish:
+    if: github.repository == 'icryelf/PocketFiles-Android' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate signed APK and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.draft_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/releases"
+          gh api "$endpoint/$RELEASE_ID" > draft.json
+          jq -e '.draft and (.prerelease | not) and (.assets | length == 1)' draft.json
+          tag=$(jq -r '.tag_name' draft.json)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          apk="PocketFiles-${tag#v}.apk"
+          [[ $(jq -r '.assets[0].name' draft.json) == "$apk" ]]
+          asset_id=$(jq -r '.assets[0].id' draft.json)
+          gh api "$endpoint/assets/$asset_id" -H 'Accept: application/octet-stream' > "$apk"
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+          python3 scripts/release.py "$apk" "$tag"
+          gh api "$endpoint?per_page=100" --jq '[.[] | select(.draft == false and .prerelease == false)]' > existing.json
+          if [[ $(jq length existing.json) != 0 ]]; then
+            gh api "$endpoint/latest" --jq '.assets[] | select(.name == "version.json") | .id' > previous_id
+            [[ $(cat previous_id) =~ ^[0-9]+$ ]]
+            gh api "$endpoint/assets/$(cat previous_id)" -H 'Accept: application/octet-stream' > previous.json
+            jq -e --slurpfile previous previous.json '.versionCode > $previous[0].versionCode' version.json
+          fi
+          gh api "$endpoint/$RELEASE_ID" | jq -e --argjson id "$asset_id" '.draft and (.assets | length == 1) and .assets[0].id == $id'
+          gh api -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=version.json" \
+            -H 'Content-Type: application/json' --input version.json --silent
+          gh api -X PATCH "$endpoint/$RELEASE_ID" -F draft=false -f make_latest=true --jq '.html_url'
